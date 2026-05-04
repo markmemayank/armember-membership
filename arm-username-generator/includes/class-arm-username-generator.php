@@ -6,38 +6,209 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Core logic for auto-generating sequential membership usernames.
  *
- * Username format: {PREFIX}{GLOBAL_SEQUENCE_NUMBER}
- * e.g. LM1036, AM1042, FNM1043
+ * Username format: {PREFIX}{PADDED_SEQUENCE_NUMBER}
+ * e.g.  LM1036, AM1042, FNM1043   (no padding)
+ *       LM01036, AM01042           (padding = 5)
  *
- * A single global counter is shared across all membership types so the
- * number part is always strictly ascending regardless of which plan is
- * being registered.
+ * A single global counter is shared across ALL membership types so the
+ * number part is always strictly ascending regardless of which plan is used.
+ *
+ * HOW IT WORKS
+ * ─────────────
+ * 1. When an ARMember AJAX registration request arrives we capture the plan_id
+ *    into $pending_plan_id (priority-1 hook, before ARMember processes it).
+ * 2. When WordPress calls wp_insert_user() the `insert_user_data` filter lets
+ *    us modify user_login *before* the DB write — no post-creation patching.
+ * 3. The counter is incremented with a single atomic SQL UPDATE to prevent
+ *    race conditions when two users register simultaneously.
  */
 class ARM_Username_Generator {
 
-	/** WordPress option keys */
-	const OPT_LAST_NUMBER  = 'arm_ugen_last_number';
+	const OPT_LAST_NUMBER   = 'arm_ugen_last_number';
 	const OPT_PLAN_PREFIXES = 'arm_ugen_plan_prefixes';
+	const OPT_PADDING       = 'arm_ugen_padding';
+
+	/** Plan ID captured early in the AJAX lifecycle, before user creation. */
+	private $pending_plan_id = 0;
 
 	public function __construct() {
-		/* Admin */
+		/* ── Admin ─────────────────────────────────────────────────────── */
 		add_action( 'admin_menu',            array( $this, 'add_admin_menu' ), 35 );
 		add_action( 'admin_post_arm_ugen_save_settings', array( $this, 'save_settings' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
 
-		/* After ARMember creates a new user via a registration form */
-		add_action( 'arm_after_add_new_user', array( $this, 'assign_username' ), 5, 2 );
+		/* ── Capture plan_id early (priority 1 = before ARMember runs) ── */
+		add_action( 'wp_ajax_arm_shortcode_form_ajax_action',        array( $this, 'detect_plan' ), 1 );
+		add_action( 'wp_ajax_nopriv_arm_shortcode_form_ajax_action', array( $this, 'detect_plan' ), 1 );
 
-		/* Frontend: enqueue preview script on public pages */
+		/*
+		 * ── Inject username INSIDE wp_insert_user, before the DB write ──
+		 * This is the critical hook. insert_user_data fires just before the
+		 * INSERT statement so the generated login is what actually lands in
+		 * wp_users — no post-creation update needed.
+		 */
+		add_filter( 'insert_user_data', array( $this, 'inject_username' ), 10, 3 );
+
+		/* ── Frontend ───────────────────────────────────────────────────── */
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_frontend_assets' ) );
-
-		/* AJAX: return the next preview username for a given plan */
 		add_action( 'wp_ajax_arm_ugen_preview',        array( $this, 'ajax_preview' ) );
 		add_action( 'wp_ajax_nopriv_arm_ugen_preview', array( $this, 'ajax_preview' ) );
 	}
 
 	/* =========================================================================
-	 * Admin Menu
+	 * Step 1 – Capture plan_id before ARMember processes the registration
+	 * ======================================================================= */
+
+	public function detect_plan() {
+		$arm_action = isset( $_POST['arm_action'] ) ? sanitize_text_field( wp_unslash( $_POST['arm_action'] ) ) : '';
+
+		/* Only act on registration actions */
+		if ( ! in_array( $arm_action, array( 'register', 'registration', 'arm_register' ), true ) ) {
+			return;
+		}
+
+		$plan_id = $this->plan_id_from_post();
+
+		if ( $plan_id && $this->get_prefix_for_plan( $plan_id ) !== '' ) {
+			$this->pending_plan_id = $plan_id;
+		}
+	}
+
+	/** Read plan ID from POST (tries primary and fallback field names). */
+	private function plan_id_from_post() {
+		if ( ! empty( $_POST['subscription_plan'] ) ) {
+			return absint( $_POST['subscription_plan'] );
+		}
+		if ( ! empty( $_POST['_subscription_plan'] ) ) {
+			return absint( $_POST['_subscription_plan'] );
+		}
+		return 0;
+	}
+
+	/* =========================================================================
+	 * Step 2 – inject_username: called by insert_user_data filter
+	 *          (fires inside wp_insert_user, BEFORE the SQL INSERT)
+	 * ======================================================================= */
+
+	/**
+	 * Replace whatever user_login was submitted with the auto-generated one.
+	 *
+	 * @param  array    $data    Data about to be written to wp_users.
+	 * @param  bool     $update  True when updating an existing user.
+	 * @param  int|null $user_id Null on new-user creation.
+	 * @return array
+	 */
+	public function inject_username( $data, $update, $user_id ) {
+		/* Only intercept new-user creation, never profile updates */
+		if ( $update ) {
+			return $data;
+		}
+
+		/* Try flag first; fall back to reading $_POST directly */
+		$plan_id = $this->pending_plan_id;
+		if ( ! $plan_id ) {
+			$arm_action = isset( $_POST['arm_action'] ) ? sanitize_text_field( wp_unslash( $_POST['arm_action'] ) ) : '';
+			if ( in_array( $arm_action, array( 'register', 'registration', 'arm_register' ), true ) ) {
+				$plan_id = $this->plan_id_from_post();
+			}
+		}
+
+		if ( ! $plan_id ) {
+			return $data;
+		}
+
+		$prefix = $this->get_prefix_for_plan( $plan_id );
+		if ( $prefix === '' ) {
+			return $data;
+		}
+
+		$new_username = $this->generate_next_username( $prefix );
+
+		$data['user_login']    = $new_username;
+		$data['user_nicename'] = sanitize_title( $new_username );
+
+		/* Reset flag so no other insert in the same request is affected */
+		$this->pending_plan_id = 0;
+
+		return $data;
+	}
+
+	/* =========================================================================
+	 * Username generation – atomic counter
+	 * ======================================================================= */
+
+	/**
+	 * Atomically increment the global counter and return the new username.
+	 * Skips already-taken usernames (handles manual imports, edge cases).
+	 *
+	 * @param  string $prefix
+	 * @return string
+	 */
+	private function generate_next_username( $prefix ) {
+		global $wpdb;
+		$attempts = 0;
+
+		do {
+			/*
+			 * Single atomic SQL statement – no read/modify/write window.
+			 * CAST(… AS UNSIGNED) guards against stored empty/NULL values.
+			 */
+			$wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options}
+					 SET    option_value = CAST(option_value AS UNSIGNED) + 1
+					 WHERE  option_name  = %s",
+					self::OPT_LAST_NUMBER
+				)
+			);
+			wp_cache_delete( self::OPT_LAST_NUMBER, 'options' );
+			$number   = (int) get_option( self::OPT_LAST_NUMBER, 1 );
+			$username = $prefix . $this->format_number( $number );
+			$attempts++;
+		} while ( username_exists( $username ) && $attempts < 50 );
+
+		return $username;
+	}
+
+	/**
+	 * Apply zero-padding to the sequence number.
+	 * Padding = 4 → 1 becomes "0001", 102 becomes "0102", 1042 becomes "1042".
+	 *
+	 * @param  int $number
+	 * @return string
+	 */
+	private function format_number( $number ) {
+		$padding = (int) get_option( self::OPT_PADDING, 0 );
+		if ( $padding > 0 ) {
+			return str_pad( (string) $number, $padding, '0', STR_PAD_LEFT );
+		}
+		return (string) $number;
+	}
+
+	/* =========================================================================
+	 * Helpers
+	 * ======================================================================= */
+
+	/** Return the prefix for a plan, or '' if the plan has no prefix set. */
+	public function get_prefix_for_plan( $plan_id ) {
+		$map = get_option( self::OPT_PLAN_PREFIXES, array() );
+		return isset( $map[ (int) $plan_id ] ) ? (string) $map[ (int) $plan_id ] : '';
+	}
+
+	/** Non-consuming preview: return what the next username WOULD be. */
+	public function peek_next_username( $plan_id ) {
+		$prefix = $this->get_prefix_for_plan( (int) $plan_id );
+		if ( $prefix === '' ) {
+			return false;
+		}
+		$number  = (int) get_option( self::OPT_LAST_NUMBER, 0 );
+		$padding = (int) get_option( self::OPT_PADDING, 0 );
+		$formatted = $padding > 0 ? str_pad( $number + 1, $padding, '0', STR_PAD_LEFT ) : (string) ( $number + 1 );
+		return $prefix . $formatted;
+	}
+
+	/* =========================================================================
+	 * Admin Menu & Settings
 	 * ======================================================================= */
 
 	public function add_admin_menu() {
@@ -55,10 +226,6 @@ class ARM_Username_Generator {
 		require ARM_UGEN_DIR . 'admin/views/page-settings.php';
 	}
 
-	/* =========================================================================
-	 * Settings: Save
-	 * ======================================================================= */
-
 	public function save_settings() {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'Permission denied.', 'arm-username-generator' ) );
@@ -66,243 +233,84 @@ class ARM_Username_Generator {
 		check_admin_referer( 'arm_ugen_save_settings' );
 
 		/* Last allotted number */
-		$last_number = isset( $_POST['arm_ugen_last_number'] )
-			? absint( $_POST['arm_ugen_last_number'] )
-			: 0;
-		update_option( self::OPT_LAST_NUMBER, $last_number );
+		$last = isset( $_POST['arm_ugen_last_number'] ) ? absint( $_POST['arm_ugen_last_number'] ) : 0;
+		update_option( self::OPT_LAST_NUMBER, $last );
+
+		/* Padding */
+		$padding = isset( $_POST['arm_ugen_padding'] ) ? absint( $_POST['arm_ugen_padding'] ) : 0;
+		update_option( self::OPT_PADDING, min( $padding, 10 ) );
 
 		/* Plan → prefix map */
-		$raw_map = isset( $_POST['arm_ugen_prefixes'] ) && is_array( $_POST['arm_ugen_prefixes'] )
+		$raw = isset( $_POST['arm_ugen_prefixes'] ) && is_array( $_POST['arm_ugen_prefixes'] )
 			? wp_unslash( $_POST['arm_ugen_prefixes'] )
 			: array();
 
-		$clean_map = array();
-		foreach ( $raw_map as $plan_id => $prefix ) {
+		$map = array();
+		foreach ( $raw as $plan_id => $prefix ) {
 			$plan_id = absint( $plan_id );
 			$prefix  = strtoupper( sanitize_text_field( trim( $prefix ) ) );
 			if ( $plan_id > 0 && $prefix !== '' ) {
-				$clean_map[ $plan_id ] = $prefix;
+				$map[ $plan_id ] = $prefix;
 			}
 		}
-		update_option( self::OPT_PLAN_PREFIXES, $clean_map );
+		update_option( self::OPT_PLAN_PREFIXES, $map );
 
-		wp_redirect(
-			add_query_arg(
-				array( 'page' => 'arm_username_generator', 'updated' => '1' ),
-				admin_url( 'admin.php' )
-			)
-		);
+		wp_redirect( add_query_arg( array( 'page' => 'arm_username_generator', 'updated' => '1' ), admin_url( 'admin.php' ) ) );
 		exit;
 	}
 
 	/* =========================================================================
-	 * Core: Assign username after registration
-	 * ======================================================================= */
-
-	/**
-	 * Hooked into arm_after_add_new_user.
-	 * Generates the next sequential username for the plan the user signed up for
-	 * and writes it directly to the database (atomic).
-	 *
-	 * @param int   $user_id     Newly created user ID.
-	 * @param array $posted_data Form POST data including subscription_plan.
-	 */
-	public function assign_username( $user_id, $posted_data ) {
-		$user_id = absint( $user_id );
-		if ( $user_id <= 0 ) {
-			return;
-		}
-
-		/* Determine the plan ID from posted data */
-		$plan_id = 0;
-		if ( ! empty( $posted_data['subscription_plan'] ) ) {
-			$plan_id = absint( $posted_data['subscription_plan'] );
-		} elseif ( ! empty( $posted_data['_subscription_plan'] ) ) {
-			$plan_id = absint( $posted_data['_subscription_plan'] );
-		}
-
-		if ( $plan_id <= 0 ) {
-			return;
-		}
-
-		$prefix = $this->get_prefix_for_plan( $plan_id );
-		if ( $prefix === '' ) {
-			return; // Plan not configured for auto-username — leave as-is.
-		}
-
-		$new_username = $this->generate_next_username( $prefix );
-		$this->update_user_login( $user_id, $new_username );
-	}
-
-	/* =========================================================================
-	 * Core: Username generation (atomic counter)
-	 * ======================================================================= */
-
-	/**
-	 * Atomically increment the global counter and return the new username.
-	 * Uses a single UPDATE statement so concurrent registrations never collide.
-	 *
-	 * @param  string $prefix e.g. 'LM', 'AM', 'FNM'
-	 * @return string         e.g. 'LM1042'
-	 */
-	private function generate_next_username( $prefix ) {
-		global $wpdb;
-
-		/*
-		 * Single atomic SQL increment — no read-modify-write race condition.
-		 * CAST ensures the stored string is treated as an integer before +1.
-		 */
-		$wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$wpdb->options}
-				 SET    option_value = CAST(option_value AS UNSIGNED) + 1
-				 WHERE  option_name  = %s",
-				self::OPT_LAST_NUMBER
-			)
-		);
-
-		/* Bust the object cache so get_option reads the fresh DB value */
-		wp_cache_delete( self::OPT_LAST_NUMBER, 'options' );
-		$number = (int) get_option( self::OPT_LAST_NUMBER, 1 );
-
-		return $prefix . $number;
-	}
-
-	/**
-	 * Preview the next username for a plan WITHOUT advancing the counter.
-	 *
-	 * @param  int    $plan_id
-	 * @return string|false  Username string, or false if plan not configured.
-	 */
-	public function peek_next_username( $plan_id ) {
-		$prefix = $this->get_prefix_for_plan( (int) $plan_id );
-		if ( $prefix === '' ) {
-			return false;
-		}
-		$number = (int) get_option( self::OPT_LAST_NUMBER, 0 );
-		return $prefix . ( $number + 1 );
-	}
-
-	/* =========================================================================
-	 * Core: DB helpers
-	 * ======================================================================= */
-
-	/**
-	 * Return the configured prefix for a plan, or '' if not configured.
-	 */
-	public function get_prefix_for_plan( $plan_id ) {
-		$map = get_option( self::OPT_PLAN_PREFIXES, array() );
-		return isset( $map[ $plan_id ] ) ? (string) $map[ $plan_id ] : '';
-	}
-
-	/**
-	 * Write a new user_login directly to wp_users and clear all related caches.
-	 * wp_update_user() intentionally prevents login changes in some WP versions,
-	 * so we bypass it with a direct query.
-	 *
-	 * @param int    $user_id
-	 * @param string $new_login
-	 */
-	private function update_user_login( $user_id, $new_login ) {
-		global $wpdb;
-
-		$wpdb->update(
-			$wpdb->users,
-			array( 'user_login' => $new_login ),
-			array( 'ID'         => $user_id ),
-			array( '%s' ),
-			array( '%d' )
-		);
-
-		/* Clear all user caches so subsequent get_userdata() calls are fresh */
-		clean_user_cache( $user_id );
-	}
-
-	/* =========================================================================
-	 * Admin Assets
+	 * Assets
 	 * ======================================================================= */
 
 	public function enqueue_admin_assets( $hook ) {
 		if ( strpos( $hook, 'arm_username_generator' ) === false ) {
 			return;
 		}
-		wp_enqueue_style(
-			'arm-ugen-admin',
-			ARM_UGEN_URL . 'admin/css/admin.css',
-			array(),
-			ARM_UGEN_VERSION
-		);
-		wp_enqueue_script(
-			'arm-ugen-admin',
-			ARM_UGEN_URL . 'admin/js/admin.js',
-			array( 'jquery' ),
-			ARM_UGEN_VERSION,
-			true
-		);
+		wp_enqueue_style(  'arm-ugen-admin', ARM_UGEN_URL . 'admin/css/admin.css',   array(), ARM_UGEN_VERSION );
+		wp_enqueue_script( 'arm-ugen-admin', ARM_UGEN_URL . 'admin/js/admin.js', array( 'jquery' ), ARM_UGEN_VERSION, true );
 	}
 
-	/* =========================================================================
-	 * Frontend Assets
-	 * ======================================================================= */
-
+	/**
+	 * Always enqueue the frontend script on public pages — ARM forms can appear
+	 * via widgets, page builders, or dynamic loading, so PHP-side detection is
+	 * unreliable. The script is small and exits early if no ARM form is found.
+	 */
 	public function enqueue_frontend_assets() {
-		/* Only load when the page likely contains an ARMember form */
-		if ( ! $this->page_has_arm_form() ) {
+		if ( is_admin() ) {
 			return;
 		}
 
-		wp_enqueue_style(
-			'arm-ugen-frontend',
-			ARM_UGEN_URL . 'admin/css/frontend.css',
-			array(),
-			ARM_UGEN_VERSION
-		);
+		wp_enqueue_style(  'arm-ugen-frontend', ARM_UGEN_URL . 'admin/css/frontend.css', array(), ARM_UGEN_VERSION );
+		wp_enqueue_script( 'arm-ugen-frontend', ARM_UGEN_URL . 'admin/js/frontend.js', array( 'jquery' ), ARM_UGEN_VERSION, true );
 
-		wp_enqueue_script(
-			'arm-ugen-frontend',
-			ARM_UGEN_URL . 'admin/js/frontend.js',
-			array( 'jquery' ),
-			ARM_UGEN_VERSION,
-			true
-		);
-
-		/* Pass plan→prefix map + previews to JS */
-		$plan_map  = get_option( self::OPT_PLAN_PREFIXES, array() );
-		$previews  = array();
+		/* Build per-plan preview data */
+		$plan_map = get_option( self::OPT_PLAN_PREFIXES, array() );
+		$previews = array();
 		foreach ( $plan_map as $pid => $prefix ) {
-			$previews[ $pid ] = $this->peek_next_username( (int) $pid );
+			$preview = $this->peek_next_username( (int) $pid );
+			if ( $preview !== false ) {
+				$previews[ $pid ] = $preview;
+			}
 		}
 
 		wp_localize_script(
 			'arm-ugen-frontend',
 			'armUgen',
 			array(
-				'ajaxUrl'       => admin_url( 'admin-ajax.php' ),
-				'nonce'         => wp_create_nonce( 'arm_ugen_preview' ),
-				'planPreviews'  => $previews,   // plan_id => "LM1042"
-				'planPrefixes'  => $plan_map,   // plan_id => "LM"
-				'readonlyMsg'   => __( 'This username is auto-generated and cannot be changed.', 'arm-username-generator' ),
+				'ajaxUrl'      => admin_url( 'admin-ajax.php' ),
+				'nonce'        => wp_create_nonce( 'arm_ugen_preview' ),
+				'planPreviews' => $previews,
+				'planPrefixes' => $plan_map,
+				'padding'      => (int) get_option( self::OPT_PADDING, 0 ),
+				'lastNumber'   => (int) get_option( self::OPT_LAST_NUMBER, 0 ),
+				'readonlyMsg'  => __( 'Username is auto-generated and cannot be changed.', 'arm-username-generator' ),
 			)
 		);
 	}
 
-	/**
-	 * Detect if the current page's post content contains an ARMember shortcode.
-	 */
-	private function page_has_arm_form() {
-		global $post;
-		if ( empty( $post->post_content ) ) {
-			return false;
-		}
-		return (
-			has_shortcode( $post->post_content, 'arm_form' )          ||
-			has_shortcode( $post->post_content, 'arm_member_panel' )  ||
-			strpos( $post->post_content, '[arm_' ) !== false
-		);
-	}
-
 	/* =========================================================================
-	 * AJAX: Preview username
+	 * AJAX: preview endpoint
 	 * ======================================================================= */
 
 	public function ajax_preview() {
@@ -314,19 +322,13 @@ class ARM_Username_Generator {
 		if ( $username === false ) {
 			wp_send_json_error( array( 'message' => 'No prefix configured for this plan.' ) );
 		}
-
 		wp_send_json_success( array( 'username' => $username ) );
 	}
 
 	/* =========================================================================
-	 * Static helpers used by the settings view
+	 * Static helpers for the settings view
 	 * ======================================================================= */
 
-	/**
-	 * Return all ARMember subscription plans as id => name array.
-	 *
-	 * @return array
-	 */
 	public static function get_all_plans() {
 		global $wpdb, $ARMemberLite;
 		$tbl = isset( $ARMemberLite->tbl_arm_subscription_plans )
