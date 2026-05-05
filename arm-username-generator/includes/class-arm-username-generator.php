@@ -38,8 +38,11 @@ class ARM_Username_Generator {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
 
 		/* ── Capture plan_id early (priority 1 = before ARMember runs) ── */
-		add_action( 'wp_ajax_arm_shortcode_form_ajax_action',        array( $this, 'detect_plan' ), 1 );
-		add_action( 'wp_ajax_nopriv_arm_shortcode_form_ajax_action', array( $this, 'detect_plan' ), 1 );
+		add_action( 'wp_ajax_arm_shortcode_form_ajax_action',             array( $this, 'detect_plan' ), 1 );
+		add_action( 'wp_ajax_nopriv_arm_shortcode_form_ajax_action',      array( $this, 'detect_plan' ), 1 );
+		/* Also hook the membership setup AJAX action (Configure Plan + Signup Page) */
+		add_action( 'wp_ajax_arm_membership_setup_form_ajax_action',      array( $this, 'detect_plan' ), 1 );
+		add_action( 'wp_ajax_nopriv_arm_membership_setup_form_ajax_action', array( $this, 'detect_plan' ), 1 );
 
 		/*
 		 * ── Inject username INSIDE wp_insert_user, before the DB write ──
@@ -60,18 +63,62 @@ class ARM_Username_Generator {
 	 * ======================================================================= */
 
 	public function detect_plan() {
-		$arm_action = isset( $_POST['arm_action'] ) ? sanitize_text_field( wp_unslash( $_POST['arm_action'] ) ) : '';
-
-		/* Only act on registration actions */
-		if ( ! in_array( $arm_action, array( 'register', 'registration', 'arm_register' ), true ) ) {
-			return;
-		}
-
+		/* Try the explicit subscription_plan POST fields first */
 		$plan_id = $this->plan_id_from_post();
+
+		/* Fallback: derive plan from arm_form_id via the membership setup table */
+		if ( ! $plan_id && ! empty( $_POST['arm_form_id'] ) ) {
+			$plan_id = $this->get_plan_from_form_id( absint( $_POST['arm_form_id'] ) );
+		}
 
 		if ( $plan_id && $this->get_prefix_for_plan( $plan_id ) !== '' ) {
 			$this->pending_plan_id = $plan_id;
 		}
+	}
+
+	/**
+	 * Look up which plan is linked to a given ARM form ID via the membership
+	 * setup table.  The setup record stores plan/form associations in a
+	 * serialised `arm_setup_modules` column.
+	 *
+	 * @param  int $form_id
+	 * @return int  Plan ID, or 0 if not found.
+	 */
+	private function get_plan_from_form_id( $form_id ) {
+		global $wpdb;
+		if ( ! $form_id ) {
+			return 0;
+		}
+
+		$tbl = $wpdb->prefix . 'arm_membership_setup';
+
+		/* Fetch all active setup records — typically very few rows */
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			"SELECT arm_setup_modules FROM `{$tbl}` WHERE arm_setup_status = 1"
+		);
+
+		if ( ! $rows ) {
+			return 0;
+		}
+
+		foreach ( $rows as $row ) {
+			$modules = maybe_unserialize( $row->arm_setup_modules );
+			if ( ! is_array( $modules ) ) {
+				continue;
+			}
+
+			$forms = isset( $modules['forms'] ) ? (array) $modules['forms'] : array();
+			if ( ! in_array( $form_id, array_map( 'intval', $forms ), true ) ) {
+				continue;
+			}
+
+			$plans = isset( $modules['plans'] ) ? (array) $modules['plans'] : array();
+			if ( ! empty( $plans ) ) {
+				return (int) reset( $plans );
+			}
+		}
+
+		return 0;
 	}
 
 	/** Read plan ID from POST (tries primary and fallback field names). */
@@ -107,10 +154,10 @@ class ARM_Username_Generator {
 		/* Try flag first; fall back to reading $_POST directly */
 		$plan_id = $this->pending_plan_id;
 		if ( ! $plan_id ) {
-			$arm_action = isset( $_POST['arm_action'] ) ? sanitize_text_field( wp_unslash( $_POST['arm_action'] ) ) : '';
-			if ( in_array( $arm_action, array( 'register', 'registration', 'arm_register' ), true ) ) {
-				$plan_id = $this->plan_id_from_post();
-			}
+			$plan_id = $this->plan_id_from_post();
+		}
+		if ( ! $plan_id && ! empty( $_POST['arm_form_id'] ) ) {
+			$plan_id = $this->get_plan_from_form_id( absint( $_POST['arm_form_id'] ) );
 		}
 
 		if ( ! $plan_id ) {
