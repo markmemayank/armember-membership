@@ -29,19 +29,35 @@
     function refreshAllPreviews() {
         var last    = getCurrentLastNumber();
         var padding = getCurrentPadding();
+        /* next number = last allotted + 1 */
         var numStr  = formatNumber(last + 1, padding);
 
-        /* Per-plan preview cells */
+        /* Per-plan preview cells — show filled prefix or suggested prefix */
         $('.arm-ugen-prefix-input').each(function () {
-            var prefix = $(this).val().toUpperCase().replace(/[^A-Z0-9]/g, '');
-            var planId = $(this).data('plan-id');
-            var $cell  = $('#preview_' + planId + ' code');
-            $cell.text(prefix ? (prefix + numStr) : '—');
+            var $input    = $(this);
+            var prefix    = $input.val().toUpperCase().replace(/[^A-Z0-9]/g, '');
+            var suggested = ($input.data('suggested') || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            var display   = prefix || suggested;
+            var planId    = $input.data('plan-id');
+            var $cell     = $('#preview_' + planId + ' code');
+            $cell.text(display ? (display + numStr) : '—');
         });
 
-        /* Padding demo line */
-        var demoPrefix = $('.arm-ugen-prefix-input').first().val().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'LM';
-        $('#arm_ugen_padding_demo').text(demoPrefix + numStr);
+        /* Padding demo: use first filled prefix, then first suggested, skip if none */
+        var demoPrefix = '';
+        $('.arm-ugen-prefix-input').each(function () {
+            var v = $(this).val().toUpperCase().replace(/[^A-Z0-9]/g, '');
+            if (v) { demoPrefix = v; return false; }
+        });
+        if (!demoPrefix) {
+            $('.arm-ugen-prefix-input').each(function () {
+                var s = ($(this).data('suggested') || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                if (s) { demoPrefix = s; return false; }
+            });
+        }
+        if (demoPrefix) {
+            $('#arm_ugen_padding_demo').text(demoPrefix + numStr);
+        }
     }
 
     /* ---------------------------------------------------------------

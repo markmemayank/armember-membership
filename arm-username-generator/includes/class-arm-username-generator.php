@@ -197,19 +197,25 @@ class ARM_Username_Generator {
 
 		do {
 			/*
-			 * Single atomic SQL statement – no read/modify/write window.
-			 * CAST(… AS UNSIGNED) guards against stored empty/NULL values.
+			 * Atomically capture the current counter value AND advance it in
+			 * one SQL round-trip using MySQL's LAST_INSERT_ID(expr) trick:
+			 *   - LAST_INSERT_ID(old_value) stores old_value in the session's
+			 *     last_insert_id and returns it, so option_value becomes old+1
+			 *     while LAST_INSERT_ID() still holds the original value.
+			 * This means the stored counter is always "last number used", and
+			 * the username gets exactly the number the admin sees in settings.
 			 */
 			$wpdb->query(
 				$wpdb->prepare(
 					"UPDATE {$wpdb->options}
-					 SET    option_value = CAST(option_value AS UNSIGNED) + 1
+					 SET    option_value = LAST_INSERT_ID( CAST(option_value AS UNSIGNED) ) + 1
 					 WHERE  option_name  = %s",
 					self::OPT_LAST_NUMBER
 				)
 			);
 			wp_cache_delete( self::OPT_LAST_NUMBER, 'options' );
-			$number   = (int) get_option( self::OPT_LAST_NUMBER, 1 );
+			/* LAST_INSERT_ID() returns the value that was stored BEFORE the +1 */
+			$number   = (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
 			$username = $prefix . $this->format_number( $number );
 			$attempts++;
 		} while ( username_exists( $username ) && $attempts < 50 );
@@ -248,10 +254,31 @@ class ARM_Username_Generator {
 		if ( $prefix === '' ) {
 			return false;
 		}
+		/*
+		 * Counter semantics: the stored value IS the next number to allot.
+		 * After a real generation, the counter already advanced so this
+		 * read gives the correct "next" value without adding 1.
+		 */
 		$number  = (int) get_option( self::OPT_LAST_NUMBER, 0 );
 		$padding = (int) get_option( self::OPT_PADDING, 0 );
-		$formatted = $padding > 0 ? str_pad( $number + 1, $padding, '0', STR_PAD_LEFT ) : (string) ( $number + 1 );
+		$formatted = $padding > 0 ? str_pad( $number, $padding, '0', STR_PAD_LEFT ) : (string) $number;
 		return $prefix . $formatted;
+	}
+
+	/**
+	 * Suggest a short uppercase prefix from a plan name.
+	 * Takes the first letter of each word: "Lifetime Member" → "LM".
+	 *
+	 * @param  string $name  Plan name.
+	 * @return string        Uppercase initials, max 10 characters.
+	 */
+	public static function suggest_prefix( $name ) {
+		$words  = preg_split( '/[\s\-_]+/', trim( $name ), -1, PREG_SPLIT_NO_EMPTY );
+		$prefix = '';
+		foreach ( $words as $word ) {
+			$prefix .= strtoupper( substr( $word, 0, 1 ) );
+		}
+		return substr( $prefix, 0, 10 );
 	}
 
 	/* =========================================================================

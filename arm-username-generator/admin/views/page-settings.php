@@ -8,6 +8,16 @@ $saved_map   = get_option( ARM_Username_Generator::OPT_PLAN_PREFIXES, array() );
 $last_number = (int) get_option( ARM_Username_Generator::OPT_LAST_NUMBER, 0 );
 $padding     = (int) get_option( ARM_Username_Generator::OPT_PADDING, 0 );
 $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
+
+/* Demo prefix: use first configured prefix, else suggest from first plan name */
+$demo_prefix = '';
+foreach ( $saved_map as $pfx ) {
+	if ( $pfx !== '' ) { $demo_prefix = $pfx; break; }
+}
+if ( $demo_prefix === '' && ! empty( $plans ) ) {
+	$demo_prefix = ARM_Username_Generator::suggest_prefix( reset( $plans ) );
+}
+if ( $demo_prefix === '' ) { $demo_prefix = 'XX'; }
 ?>
 <div class="wrap arm-ugen-wrap">
 	<h1><?php esc_html_e( 'Username Generator Settings', 'arm-username-generator' ); ?></h1>
@@ -20,14 +30,14 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 
 	<div class="arm-ugen-intro">
 		<p>
-			<?php esc_html_e( 'Assign a prefix to each membership plan. When a member registers, a username is automatically generated using the prefix and the next number in the global sequence.', 'arm-username-generator' ); ?>
+			<?php esc_html_e( 'Assign a prefix to each membership plan. When a member registers, a username is automatically generated using the plan prefix and the current sequence number.', 'arm-username-generator' ); ?>
 		</p>
 		<p>
 			<strong><?php esc_html_e( 'Example (no padding):', 'arm-username-generator' ); ?></strong>
-			<code>LM1041 → LM1042 → AM1043 → FNM1044</code>
+			<code>LM1041 → AM1042 → FNM1043 → LM1044</code>
 			&nbsp;&nbsp;
 			<strong><?php esc_html_e( 'Example (padding = 5):', 'arm-username-generator' ); ?></strong>
-			<code>LM01041 → LM01042 → AM01043</code>
+			<code>LM01041 → AM01042 → FNM01043</code>
 		</p>
 	</div>
 
@@ -59,8 +69,8 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 						<p class="description">
 							<?php
 							printf(
-								/* translators: %d = next number to be assigned */
-								esc_html__( 'The last number that was allotted. The next registration will use number %d.', 'arm-username-generator' ),
+								/* translators: %d = the number that will be used for the next username */
+								esc_html__( 'This is the last number that was allotted. The next registration will use number %d and this counter will advance automatically.', 'arm-username-generator' ),
 								$last_number + 1
 							);
 							?>
@@ -82,7 +92,6 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 							max="10"
 							step="1"
 							class="small-text"
-							id="arm_ugen_padding"
 						>
 						<p class="description">
 							<?php esc_html_e( 'Minimum digits for the number part. 0 = no padding (1, 42, 1042). 4 = zero-pad to 4 digits (0001, 0042, 1042).', 'arm-username-generator' ); ?>
@@ -90,8 +99,10 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 						<p class="arm-ugen-padding-demo">
 							<?php esc_html_e( 'Preview:', 'arm-username-generator' ); ?>
 							<code id="arm_ugen_padding_demo"><?php
-								$demo = $padding > 0 ? str_pad( $last_number + 1, $padding, '0', STR_PAD_LEFT ) : $last_number + 1;
-								echo esc_html( 'LM' . $demo );
+								$demo = $padding > 0
+									? str_pad( $last_number + 1, $padding, '0', STR_PAD_LEFT )
+									: (string) ( $last_number + 1 );
+								echo esc_html( $demo_prefix . $demo );
 							?></code>
 						</p>
 					</td>
@@ -111,7 +122,7 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 				</p>
 			<?php else : ?>
 				<p class="description">
-					<?php esc_html_e( 'Leave a prefix blank to exclude that plan from auto-username generation (users will get a WordPress-default username instead).', 'arm-username-generator' ); ?>
+					<?php esc_html_e( 'Set the prefix for each plan. Prefixes are pre-filled based on plan name initials — update them as needed and save. Leave a prefix blank to skip auto-username generation for that plan.', 'arm-username-generator' ); ?>
 				</p>
 
 				<table class="widefat arm-ugen-plan-table">
@@ -124,11 +135,12 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 					</thead>
 					<tbody>
 					<?php foreach ( $plans as $plan_id => $plan_name ) :
-						$prefix  = isset( $saved_map[ $plan_id ] ) ? $saved_map[ $plan_id ] : '';
-						$num_str = $padding > 0
+						$prefix    = isset( $saved_map[ $plan_id ] ) ? $saved_map[ $plan_id ] : '';
+						$suggested = ARM_Username_Generator::suggest_prefix( $plan_name );
+						$num_str   = $padding > 0
 							? str_pad( $last_number + 1, $padding, '0', STR_PAD_LEFT )
 							: (string) ( $last_number + 1 );
-						$preview = $prefix !== '' ? $prefix . $num_str : '—';
+						$preview   = $prefix !== '' ? $prefix . $num_str : ( $suggested !== '' ? $suggested . $num_str : '—' );
 					?>
 						<tr>
 							<td>
@@ -140,10 +152,11 @@ $updated     = isset( $_GET['updated'] ) && $_GET['updated'] === '1';
 									type="text"
 									name="arm_ugen_prefixes[<?php echo esc_attr( $plan_id ); ?>]"
 									value="<?php echo esc_attr( $prefix ); ?>"
-									placeholder="<?php esc_attr_e( 'e.g. LM', 'arm-username-generator' ); ?>"
+									placeholder="<?php echo esc_attr( $suggested ); ?>"
 									maxlength="10"
 									class="arm-ugen-prefix-input"
 									data-plan-id="<?php echo esc_attr( $plan_id ); ?>"
+									data-suggested="<?php echo esc_attr( $suggested ); ?>"
 								>
 							</td>
 							<td class="arm-ugen-preview-cell" id="preview_<?php echo esc_attr( $plan_id ); ?>">
